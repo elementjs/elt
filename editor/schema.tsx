@@ -240,6 +240,9 @@ export function concrete_factory(factory: Factory<unknown>, value: unknown): Fac
  * slot's own when it can handle the value, else unknown mode's.
  */
 export function resolve_in_slot(slot: Factory<unknown>, value: unknown): Factory<unknown> {
+  // The placeholder of a slot the schema forbids (an undeclared key under `free_keys: false`) handles
+  // nothing on purpose: it stays, instead of giving way to a widget that would edit the value.
+  if (slot === unrepresentable_factory) return slot
   if (slot.canHandle(value)) return concrete_factory(slot, value)
   return resolve_unknown_value(value)
 }
@@ -1206,8 +1209,30 @@ export function object(opts: ObjectOptions = { properties: [] }) {
   return new ObjectFactory(opts)
 }
 
+/**
+ * Whether a table can lay out rows of `values`: `object()` (a column is a declared property) or
+ * `anything` (no schema, columns come from the data). Any other row type (an `either`, a scalar…)
+ * has no predictable columns. A `forward()` is looked through, which resolves it.
+ */
+function supports_table(values: Factory<unknown>): boolean {
+  const row_factory = unforward(values)
+  return row_factory instanceof ObjectFactory || row_factory === anything
+}
+
+const TABLE_UNSUPPORTED =
+  'array({ mode: "table" }): `values` must be object(…) or anything, a table needs predictable columns; use a list for other row types'
+
 export class ArrayFactory extends Factory<ArrayOptions> {
   readonly kind = "array"
+
+  constructor(options: ArrayOptions) {
+    super(options)
+    // A forward() can't be resolved yet (it usually points back at a factory being built): it is
+    // checked when rendering.
+    if (options.mode === "table" && !(options.values instanceof ForwardFactory) && !supports_table(options.values)) {
+      throw new Error(TABLE_UNSUPPORTED)
+    }
+  }
 
   override canHandle(value: unknown): boolean {
     return Array.isArray(value)
@@ -1237,7 +1262,11 @@ export class ArrayFactory extends Factory<ArrayOptions> {
     const values_factory = this.options.values
     const mode = this.options.mode ?? "auto"
     const arr = o_value.get()
-    const use_table = mode === "table" || (mode === "auto" && Array.isArray(arr) && this.eval_auto_table(arr))
+    // `auto` only picks a table for rows a table can lay out; the others get the list, whose rows resolve their own factory.
+    const table_ok = supports_table(values_factory)
+    if (mode === "table" && !table_ok) throw new Error(TABLE_UNSUPPORTED)
+    const use_table =
+      mode === "table" || (mode === "auto" && table_ok && Array.isArray(arr) && this.eval_auto_table(arr))
 
     if (use_table) {
       return this.render_table(o_value, filter, values_factory, defaults)
@@ -1366,7 +1395,8 @@ export class ArrayFactory extends Factory<ArrayOptions> {
 
     const delete_at = (i: number) =>
       removal(REMOVE.row, allows_delete(this.options) && (() => remove_array_at(o_value, i)))
-    // A column's slot: the type the rows' schema declares for it, unknown mode otherwise.
+    // A column's slot: the type the rows' schema declares for it, unknown mode otherwise. Shared by the
+    // cell and its menu, so both offer the same types.
     const column_slot = (col: string) => {
       const row_factory = unforward(values_factory)
       return row_factory instanceof ObjectFactory ? slot_for_key(col, row_factory.options) : anything
@@ -1431,7 +1461,7 @@ export class ArrayFactory extends Factory<ArrayOptions> {
                     render_element_or_preview(
                       safe_table_cell(o_value, i, col),
                       `${i}:${col}`,
-                      values_factory,
+                      column_slot(col),
                       settings,
                     ),
                   ),

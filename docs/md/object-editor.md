@@ -214,6 +214,37 @@ const o_ledger = o([
 return <ObjectEditor model={o_ledger} schema={ledger_schema} packed />
 ```
 
+## Table — typed columns
+
+A table's `values` says what its rows are, and so what its columns are. With `values: object({ properties })`, a column shows the type its property declares (a name given as a `RegExp` matches every column it fits), and the column's menu offers the types of that property. A cell whose value the column's type can't handle shows the generic widget instead. With `free_keys: false`, a column the properties don't declare shows as unsupported. With `values: anything`, or none, the columns come from `columns` or from the data and every cell is in unknown mode.
+
+A table needs predictable columns, so `values` must be one of those two. `array({ mode: "table", values: either(…) })` throws when the schema is built, and `mode: "auto"` lays such an array out as a list, where each row resolves its own type.
+
+```tsx
+//@inline-example
+import { o } from "elt"
+import { ObjectEditor, array, boolean, object, select, string } from "elt/editor"
+
+const team_schema = array({
+  chrome_label: "Team",
+  mode: "table",
+  values: object({
+    properties: [
+      { name: "name", type: string() },
+      { name: "role", type: select({ options: ["author", "editor", "reviewer"] }) },
+      { name: "active", type: boolean() },
+    ],
+  }),
+  item_default: () => ({ name: "", role: "author", active: true }),
+})
+
+const o_team = o([
+  { name: "Ada Lovelace", role: "author", active: true },
+  { name: "Charles Babbage", role: "reviewer", active: false },
+])
+return <ObjectEditor model={o_team} schema={team_schema} packed />
+```
+
 ## Large table — virtual scrolling
 
 Large tables (thousands of rows) are virtual grids (`RepeatVirtual` in an `e-grid`): only the rows near the visible part are rendered. Columns take the width of the first rows shown, then keep it while you scroll; drag a header's right edge to resize one. Here, 10,000 rows generated when the example runs:
