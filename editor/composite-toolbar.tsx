@@ -7,6 +7,7 @@ import/export, Delete) is the shell's: it knows the column's slot and parent.
 
 import { $bind, $click, o, type Renderable } from "elt"
 import { theme } from "elt/ui/theme"
+import { type ErrorCounts, error_details, error_summary } from "./errors"
 import { Plus } from "./icons"
 import type { CommonNodeOptions, Factory, WidgetHeader } from "./schema"
 
@@ -135,6 +136,12 @@ export interface EditorSettings {
   show_menu: o.RO<boolean>
   /** Nothing can change the value: controls don't edit, no Add, Undo/Redo, type change or remove. */
   readonly: o.RO<boolean>
+  /**
+   * What a composite's error warning covers: the values it shows now (false), or every value it holds,
+   * the ones not on the page included (true). The second runs the schema's `check` functions over the
+   * whole collection, so it costs more on a large one. Only a node's own option replaces it, it is not inherited.
+   */
+  check_all: o.RO<boolean>
 }
 
 /** The editor-wide defaults, before any attribute or node option. */
@@ -145,6 +152,7 @@ export const default_settings: EditorSettings = {
   show_add: true,
   show_menu: true,
   readonly: false,
+  check_all: false,
 }
 
 /**
@@ -179,6 +187,7 @@ export function resolve_settings(options: CommonNodeOptions | undefined, default
     show_add: options?.show_add ?? defaults.show_add,
     show_menu: options?.show_menu ?? defaults.show_menu,
     readonly: or_readonly(options?.readonly, defaults.readonly),
+    check_all: options?.check_all ?? defaults.check_all,
   }
 }
 
@@ -192,6 +201,8 @@ export interface CompositeToolbarProps {
   import_export_addons?: { id: string; label: string }[]
   /** Header-line warning (Table's "extra keys"). */
   warning?: Renderable
+  /** The errors of the composite's values (see errors.ts): a ⚠ with the codes as its tooltip, while there are any. */
+  errors?: o.ReadonlyObservable<ErrorCounts>
   /** The toolbar's add button ("+ Add key", …), when the composite allows adding. */
   add?: { label: string; on_add: () => void } | null
   /** The settings in force where this composite is shown (editor attributes, inherited `packed`). */
@@ -263,7 +274,12 @@ export function render_composite_chrome(props: CompositeToolbarProps): {
   return {
     header: {
       o_label: oo_label,
-      actions: props.warning ?? null,
+      actions: [
+        props.warning ?? null,
+        props.errors?.tf((counts) =>
+          counts.size === 0 ? null : <span title={error_details(counts)}>⚠ {error_summary(counts)}</span>,
+        ),
+      ],
       add: add_button,
       import_export: factory.options.show_import_export === false ? [] : import_export_addons,
     },

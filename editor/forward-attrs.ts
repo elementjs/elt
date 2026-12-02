@@ -8,7 +8,8 @@ export function $forward_attrs(attrs: Record<string, unknown>, skip: ReadonlySet
   return (node) => {
     const el = node as Element
     for (const [name, value] of Object.entries(attrs)) {
-      if (skip.has(name) || value === undefined) continue
+      // `check` is the editor's validation function (a `CheckOption`), never an attribute.
+      if (skip.has(name) || name === "check" || value === undefined) continue
       if (o.is_observable(value)) {
         node_observe_attribute(el, name, value as o.RO<string | boolean | null | undefined | number>)
         continue

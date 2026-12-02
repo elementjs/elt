@@ -154,6 +154,7 @@ export class ObjectEditorShell<T = unknown> {
       show_add: this.options.show_add ?? default_settings.show_add,
       show_menu: this.options.show_menu ?? default_settings.show_menu,
       readonly: this.options.readonly ?? default_settings.readonly,
+      check_all: this.options.check_all ?? default_settings.check_all,
     }
 
     // The strip of columns: separate components, spaced at the section step, each

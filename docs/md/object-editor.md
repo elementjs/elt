@@ -22,6 +22,7 @@ section: UI Recipes
 | `packed` | `o.RO<boolean>` (default `false`) | Draw each column as one framed group whose header line, toolbar and rows touch and share lines. Without it, a column has no frame: its rows are spaced by the usual elt/ui spacing. See [Packed or not](#packed-or-not) |
 | `show_title`, `show_filter`, `show_add`, `show_menu` | `o.RO<boolean>` (default `true`) | Which parts of a column appear. See [Showing and hiding parts](#showing-and-hiding-parts) |
 | `readonly` | `o.RO<boolean>` (default `false`) | Show the value without letting the editor change it. `true`, not an observable, also lets the model be read-only and turns the history off. See [Read-only](#read-only) |
+| `check_all` | `o.RO<boolean>` (default `false`) | What the ⚠ of values in error covers: the values on the page, or the whole collection. See [Checking values](#checking-values) |
 | `show_undo_redo` | `o.RO<boolean>` (default `true`) | The *Undo*/*Redo* buttons of the root column's header line (icons, shown only when there is something to undo or redo) |
 | `out_breadcrumb` | `o.Out<string[]>` | Written with the titles of the opened columns after the root (`[]` when only the root is open), when the editor is built, then on every change while it is on screen. You create the observable and read it; the editor only writes it. See [Components § Reactive attributes](./components.md#reactive-attributes) |
 | `undo` | `{ depth?, import_undo_depth? } \| false` | Size of the *Undo*/*Redo* history. `false` turns the history off: no buttons, no shortcut |
@@ -244,6 +245,16 @@ const o_team = o([
 ])
 return <ObjectEditor model={o_team} schema={team_schema} packed />
 ```
+
+## Checking values
+
+A schema node takes a `check` option: a function from a value to the code of its error, or `null` when it is fine (`number({ check: (n) => (n < 0 ? "negative" : null) })`). It is on every kind of node, `object()`, `array()` and the others included, where it checks the whole value (an object whose `from` is after its `to`). The code is shown as it is, so it is yours to translate if you need to.
+
+A composite whose schema has a `check` somewhere under it shows a ⚠ on its header line, with the number of values in error (`2 errors`) and, as its tooltip, one line per code with its count (`negative (×2)`). A composite whose schema has none does no checking: nothing is tracked, and its `o_error` is the shared "no error" observable. The browser's own errors on a field (a `min`, a `pattern`) are not counted unless a `check` covers them.
+
+By default, the warning covers the values currently on the page: a row scrolled out of a virtual table is not counted, and the values inside a nested value are not counted (its own `check` is, and once it is open, its column shows its own warning). `check_all` (an editor attribute, or an option of a node, which replaces it for that node only) makes it cover every value the composite holds, nested ones included, without opening them. It runs the `check` functions over the whole collection, so it costs more on a large one; a later edit only checks again the values it changed (edits replace objects, never change one in place, which this relies on). In a table, a row's own `check` is only run with `check_all`.
+
+A `check` result on a scalar is the composite's to show: a column opened on a scalar doesn't draw it.
 
 ## Large table — virtual scrolling
 

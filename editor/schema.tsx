@@ -43,6 +43,7 @@ import {
 import { DateTimePicker, type DateTimePickerAttributesBase } from "elt/ui/date"
 import { $auto_grow } from "elt/ui/textarea"
 import type { SelectSingleAttributes } from "elt/ui/select"
+import { add_counts, type ErrorCounts, error_summary, MountedErrors, NO_ERRORS } from "./errors"
 import { $forward_attrs, skip_keys } from "./forward-attrs"
 import { ink_classes, type_style_of_kind, type_style_of_value } from "./type-style"
 import {
@@ -112,11 +113,9 @@ export interface RenderableWidget {
   // widget whose control can't fill a cell (a checkbox) wraps it in one element that does.
   render(): Renderable
 
-  // Error code for this widget's own value. Codes are translated to
-  // renderables via i18n that's still unspecified; v1 just draws the code.
-  // Composite widgets (Object/Array/...) additionally aggregate their
-  // children's errors into a warning surfaced on their own toolbar (see
-  // Layer 3's `o_has_extra_keys` for the precedent) -- not modeled here yet.
+  // Error code for this widget's own value, v1 just draws the code. A composite (Object/Array/...) reports
+  // how many of its values are in error ("2 errors"), counted from their schema's `check` functions (see
+  // `CheckOption`), and shows it on its header line. The shared "no error" observable when nothing under it has a `check`.
   o_error: o.ReadonlyObservable<string | null>
 
   // Composite widgets' chrome (render_composite_chrome), hoisted out of the body so the shell can
@@ -253,6 +252,95 @@ function unforward(f: Factory<unknown>): Factory<unknown> {
   return f
 }
 
+/** The `check` function of a factory's options, if it has one. */
+function check_of(factory: Factory<unknown>): ((value: unknown) => string | null) | undefined {
+  const check = (unforward(factory).options as CheckOption | undefined)?.check
+  return typeof check === "function" ? check : undefined
+}
+
+const HAS_CHECK = new WeakMap<Factory<unknown>, boolean>()
+
+/**
+ * Whether `factory` or anything in its schema has a `check`: the composites do no checking, track
+ * nothing, when it doesn't. A schema can loop back on itself (`forward()`), and unknown mode
+ * (`anything`) has no `check`. Asked once per factory: one is shared by every row.
+ */
+function has_check(factory: Factory<unknown>): boolean {
+  let known = HAS_CHECK.get(factory)
+  if (known === undefined) {
+    const seen = new Set<Factory<unknown>>()
+    const walk = (f: Factory<unknown>): boolean => {
+      f = unforward(f)
+      if (f === anything || seen.has(f)) return false
+      seen.add(f)
+      return check_of(f) != null || f.check_slots().some(walk)
+    }
+    known = walk(factory)
+    HAS_CHECK.set(factory, known)
+  }
+  return known
+}
+
+/** The results of the whole-collection check, by factory then by value: an edit leaves the rows it didn't touch as they were. */
+type CheckCache = WeakMap<Factory<unknown>, WeakMap<object, ErrorCounts>>
+
+/**
+ * The errors of `value` and of everything it holds, in `slot`. Edits replace the objects they change
+ * and leave the others as they are, so a value seen again is not checked again.
+ */
+function check_counts(slot: Factory<unknown>, value: unknown, cache: CheckCache): ErrorCounts {
+  const factory = resolve_in_slot(slot, value)
+  if (!has_check(factory)) return NO_ERRORS
+  const cacheable = typeof value === "object" && value !== null
+  let by_value = cache.get(factory)
+  if (cacheable) {
+    const hit = by_value?.get(value)
+    if (hit) return hit
+  }
+  const counts = new Map<string, number>()
+  const own = check_of(factory)?.(value)
+  if (own != null) counts.set(own, 1)
+  for (const [child_slot, child] of factory.check_children(value)) {
+    add_counts(counts, check_counts(child_slot, child, cache))
+  }
+  if (cacheable) {
+    if (!by_value) {
+      by_value = new WeakMap()
+      cache.set(factory, by_value)
+    }
+    by_value.set(value, counts)
+  }
+  return counts
+}
+
+/** What a composite does about errors; `null` when nothing under it has a `check`. */
+interface CompositeErrors {
+  /** Given to the cells, which report to it. Absent when the whole collection is always checked. */
+  mounted: MountedErrors | undefined
+  oo_counts: o.ReadonlyObservable<ErrorCounts>
+  oo_error: o.ReadonlyObservable<string | null>
+}
+
+function composite_errors(
+  factory: Factory<unknown>,
+  o_value: o.Observable<unknown>,
+  settings: EditorSettings,
+): CompositeErrors | null {
+  if (!has_check(factory)) return null
+  const mounted = settings.check_all === true ? undefined : new MountedErrors()
+  const cache: CheckCache = new WeakMap()
+  const oo_counts = o.expression((get): ErrorCounts => {
+    const value = get(o_value)
+    if (get(settings.check_all)) return check_counts(factory, value, cache)
+    const counts = new Map<string, number>()
+    const own = check_of(factory)?.(value)
+    if (own != null) counts.set(own, 1)
+    if (mounted) add_counts(counts, get(mounted.o_counts))
+    return counts
+  })
+  return { mounted, oo_counts, oo_error: oo_counts.tf(error_summary) }
+}
+
 /**
  * The types a value in `slot` may be changed to: the slot's own when the schema declares it (an
  * `either()`'s branches; a single type offers only itself), unknown mode's catalog when it doesn't
@@ -311,13 +399,42 @@ function render_child_cell(
   resolve: (value: unknown) => Factory<unknown>,
   settings: EditorSettings,
   on_delete?: Removal,
+  errors?: MountedErrors,
 ): Renderable {
   return o_sticky_factory(o_child, resolve).tf((factory) => {
     if (factory == null) return null
-    if (COMPOSITE_KINDS.has(factory.kind)) return render_composite_preview(o_child, title, factory, slot, on_delete)
+    if (COMPOSITE_KINDS.has(factory.kind)) {
+      return track_cell_errors(
+        render_composite_preview(o_child, title, factory, slot, on_delete),
+        o_child,
+        factory,
+        errors,
+      )
+    }
     if (NULLISH_KINDS.has(factory.kind)) return render_nullish_cell(o_child, title, factory, slot, settings)
-    return factory.render(o_child, settings).render()
+    const widget = factory.render(o_child, settings)
+    return track_cell_errors(widget.render(), o_child, factory, errors, widget.o_error)
   })
+}
+
+/**
+ * Reports the cell's errors to its composite while it is on the page: what the factory's `check` says
+ * of the value, else the widget's own error. Nothing is tracked for a factory with no `check`.
+ */
+function track_cell_errors(
+  cell: Renderable,
+  o_child: o.Observable<unknown>,
+  factory: Factory<unknown>,
+  errors: MountedErrors | undefined,
+  o_widget_error?: o.ReadonlyObservable<string | null>,
+): Renderable {
+  const check = check_of(factory)
+  if (!errors || !check || !(cell instanceof Node)) return cell
+  errors.track(
+    cell,
+    o.expression((get) => check(get(o_child)) ?? (o_widget_error ? get(o_widget_error) : null)),
+  )
+  return cell
 }
 
 const NULLISH_KINDS = new Set(["null", "undefined"])
@@ -362,8 +479,9 @@ function render_element_or_preview(
   slot: Factory<unknown>,
   settings: EditorSettings,
   on_delete?: Removal,
+  errors?: MountedErrors,
 ): Renderable {
-  return render_child_cell(o_child, title, slot, (value) => resolve_in_slot(slot, value), settings, on_delete)
+  return render_child_cell(o_child, title, slot, (value) => resolve_in_slot(slot, value), settings, on_delete, errors)
 }
 
 // Shared, immutable sentinel -- widgets with nothing to report reuse this
@@ -434,6 +552,17 @@ export abstract class Factory<Options> {
     return []
   }
 
+  // The slots of the values this factory holds (an object's property types, an array's `values`…), for
+  // `has_check`. None for a scalar.
+  check_slots(): Factory<unknown>[] {
+    return []
+  }
+
+  // What `value` holds, each with its slot: the values `check` runs on when checking the whole collection.
+  check_children(_value: unknown): Iterable<[Factory<unknown>, unknown]> {
+    return []
+  }
+
   // Type-safe partial override for schema supplement (Layer 5's "extend the
   // default"). Factories are class instances, not plain data, so this
   // replaces "generic deep-merge" as the merge mechanism. Default: shallow-
@@ -478,12 +607,22 @@ export interface EitherOptions {
 export type UndefinedOptions = NoOptions
 
 /**
+ * `check` validates a value: the error code it is in, null when it is fine. A composite shows a ⚠ on
+ * its header line for the values in error (see `check_all` in `EditorSettings` for which ones). The
+ * code is shown as is, with the number of values returning it. A composite with no `check` anywhere
+ * in its schema does no checking at all.
+ */
+export interface CheckOption {
+  check?: (value: unknown) => string | null
+}
+
+/**
  * Node-level config shared by every composite factory (Layer 5). The presentation options below
  * replace, for this node, the editor-wide attribute of the same name (`<ObjectEditor packed …>`);
  * `packed` also carries on to the columns and popups opened from this node, the others do not.
  * `readonly` is the exception: it adds to the attribute rather than replacing it, and carries on.
  */
-export interface CommonNodeOptions {
+export interface CommonNodeOptions extends CheckOption {
   /** Replace default constructor/cardinality title, or false to hide. */
   chrome_label?: string | false
   open_as?: "column" | "popup"
@@ -504,6 +643,8 @@ export interface CommonNodeOptions {
    * undo the editor's `readonly`, nor that of the node it was opened from.
    */
   readonly?: boolean
+  /** Replaces the editor-wide `check_all` for this node only: what it opens doesn't inherit it. */
+  check_all?: boolean
   /** The import/export entries of the `…` menu. This node only; there is no editor-wide attribute. */
   show_import_export?: boolean
 }
@@ -576,26 +717,27 @@ export interface MapOptions extends CommonNodeOptions {
 
 /** Factory-only: switches between `<input>` and `<textarea>`. */
 
-export interface StringOptions extends Omit<attrs_input, "type" | "value"> {
+export interface StringOptions extends Omit<attrs_input, "type" | "value">, CheckOption {
   multiline?: boolean
 }
 
-export interface NumberOptions extends Omit<attrs_input, "type" | "value" | "checked"> {
+export interface NumberOptions extends Omit<attrs_input, "type" | "value" | "checked">, CheckOption {
   allow_non_finite?: boolean
 }
 
-export type BooleanOptions = Omit<attrs_input, "type" | "value" | "checked">
+export type BooleanOptions = Omit<attrs_input, "type" | "value" | "checked"> & CheckOption
 
-export type ColorOptions = NoOptions
+export type ColorOptions = CheckOption
 
-export interface DatetimeOptions extends Omit<DateTimePickerAttributesBase, "model" | "clearable"> {
+export interface DatetimeOptions extends Omit<DateTimePickerAttributesBase, "model" | "clearable">, CheckOption {
   date?: boolean
   time?: boolean
   nullable?: boolean
 }
 
 export interface SelectOptions<T, T2 = T>
-  extends Omit<SelectSingleAttributes<T, T2>, "model" | "multiple" | "options" | "convert_fn" | "label_fn"> {
+  extends Omit<SelectSingleAttributes<T, T2>, "model" | "multiple" | "options" | "convert_fn" | "label_fn">,
+    CheckOption {
   options: T2[]
   convert_fn?: (opt: T2) => T
   label_fn?: (opt: T2) => Renderable
@@ -1018,8 +1160,20 @@ export class ObjectFactory extends Factory<ObjectOptions> {
     return {}
   }
 
+  override check_slots() {
+    return (this.options.properties ?? []).map((p) => p.type)
+  }
+
+  override *check_children(value: unknown) {
+    if (is_plain_object(value)) {
+      for (const [key, child] of Object.entries(value))
+        yield [slot_for_key(key, this.options), child] as [Factory<unknown>, unknown]
+    }
+  }
+
   render(o_value: o.Observable<unknown>, defaults: EditorSettings = default_settings): RenderableWidget {
     const settings = resolve_settings(this.options, defaults)
+    const checks = composite_errors(this, o_value, settings)
     const can_add = object_allows_free_keys(this.options)
     const filter = create_filter_state()
     const declared_keys = new Set(
@@ -1075,6 +1229,7 @@ export class ObjectFactory extends Factory<ObjectOptions> {
         (value) => resolve_factory_for_key(key, value, this.options),
         settings,
         on_delete,
+        checks?.mounted,
       )
 
     const add_transient = () => {
@@ -1091,6 +1246,7 @@ export class ObjectFactory extends Factory<ObjectOptions> {
 
     return {
       ...render_composite_chrome({
+        errors: checks?.oo_counts,
         settings: defaults,
         factory: this as Factory<CommonNodeOptions>,
         o_value,
@@ -1141,7 +1297,7 @@ export class ObjectFactory extends Factory<ObjectOptions> {
             )
           },
         }),
-      o_error: o_no_error,
+      o_error: checks?.oo_error ?? o_no_error,
     }
   }
 
@@ -1252,6 +1408,14 @@ export class ArrayFactory extends Factory<ArrayOptions> {
     return []
   }
 
+  override check_slots() {
+    return [this.options.values]
+  }
+
+  override *check_children(value: unknown) {
+    if (Array.isArray(value)) for (const item of value) yield [this.options.values, item] as [Factory<unknown>, unknown]
+  }
+
   // The same values as a Set or a Map.
   override type_change_extra(): Factory<unknown>[] {
     return [set({ values: this.options.values }), map({ keys: string(), values: this.options.values })]
@@ -1281,6 +1445,7 @@ export class ArrayFactory extends Factory<ArrayOptions> {
     defaults: EditorSettings,
   ): RenderableWidget {
     const settings = resolve_settings(this.options, defaults)
+    const checks = composite_errors(this, o_value, settings)
     const o_visible_indices = visible_array_indices(o_value, filter, (item) => [value_preview_text(item)])
 
     const transient_rows = new Map<string, o.Observable<unknown>>()
@@ -1312,6 +1477,7 @@ export class ArrayFactory extends Factory<ArrayOptions> {
 
     return {
       ...render_composite_chrome({
+        errors: checks?.oo_counts,
         settings: defaults,
         factory: this as Factory<CommonNodeOptions>,
         o_value,
@@ -1339,6 +1505,7 @@ export class ArrayFactory extends Factory<ArrayOptions> {
                   values_factory,
                   settings,
                   delete_at(i),
+                  checks?.mounted,
                 ),
               )}
             </e-grid-row>
@@ -1356,7 +1523,7 @@ export class ArrayFactory extends Factory<ArrayOptions> {
             )
           },
         }),
-      o_error: o_no_error,
+      o_error: checks?.oo_error ?? o_no_error,
     }
   }
 
@@ -1367,6 +1534,7 @@ export class ArrayFactory extends Factory<ArrayOptions> {
     defaults: EditorSettings,
   ): RenderableWidget {
     const settings = resolve_settings(this.options, defaults)
+    const checks = composite_errors(this, o_value, settings)
     const oo_columns = o_value.tf((value) =>
       Array.isArray(value) ? table_column_keys(value, this.options.columns) : [],
     )
@@ -1404,6 +1572,7 @@ export class ArrayFactory extends Factory<ArrayOptions> {
 
     return {
       ...render_composite_chrome({
+        errors: checks?.oo_counts,
         settings: defaults,
         factory: this as Factory<CommonNodeOptions>,
         o_value,
@@ -1463,6 +1632,8 @@ export class ArrayFactory extends Factory<ArrayOptions> {
                       `${i}:${col}`,
                       column_slot(col),
                       settings,
+                      undefined,
+                      checks?.mounted,
                     ),
                   ),
                 ),
@@ -1470,7 +1641,7 @@ export class ArrayFactory extends Factory<ArrayOptions> {
             </e-grid-row>
           ),
         }),
-      o_error: o_no_error,
+      o_error: checks?.oo_error ?? o_no_error,
     }
   }
 
@@ -1535,6 +1706,15 @@ export class SetFactory extends Factory<SetOptions> {
     return new Set()
   }
 
+  override check_slots() {
+    return [this.options.values]
+  }
+
+  override *check_children(value: unknown) {
+    if (value instanceof Set)
+      for (const member of value) yield [this.options.values, member] as [Factory<unknown>, unknown]
+  }
+
   // The same values as an array or a Map.
   override type_change_extra(): Factory<unknown>[] {
     return [array({ values: this.options.values }), map({ keys: string(), values: this.options.values })]
@@ -1542,6 +1722,7 @@ export class SetFactory extends Factory<SetOptions> {
 
   render(o_value: o.Observable<unknown>, defaults: EditorSettings = default_settings): RenderableWidget {
     const settings = resolve_settings(this.options, defaults)
+    const checks = composite_errors(this, o_value, settings)
     const filter = create_filter_state()
     const values_factory = this.options.values
     const oo_members = o_value.tf((v) => (v instanceof Set ? [...v] : []))
@@ -1579,6 +1760,7 @@ export class SetFactory extends Factory<SetOptions> {
 
     return {
       ...render_composite_chrome({
+        errors: checks?.oo_counts,
         settings: defaults,
         factory: this as Factory<CommonNodeOptions>,
         o_value,
@@ -1605,6 +1787,7 @@ export class SetFactory extends Factory<SetOptions> {
                 values_factory,
                 settings,
                 delete_member(o_member.get()),
+                checks?.mounted,
               )}
             </e-grid-row>
           ),
@@ -1620,7 +1803,7 @@ export class SetFactory extends Factory<SetOptions> {
             )
           },
         }),
-      o_error: o_no_error,
+      o_error: checks?.oo_error ?? o_no_error,
     }
   }
 }
@@ -1649,6 +1832,19 @@ export class MapFactory extends Factory<MapOptions> {
     return new Map()
   }
 
+  override check_slots() {
+    return [this.options.keys, this.options.values]
+  }
+
+  override *check_children(value: unknown) {
+    if (value instanceof Map) {
+      for (const [key, child] of value) {
+        yield [this.options.keys, key] as [Factory<unknown>, unknown]
+        yield [this.options.values, child] as [Factory<unknown>, unknown]
+      }
+    }
+  }
+
   // The same values as an array or a Set.
   override type_change_extra(): Factory<unknown>[] {
     return [array({ values: this.options.values }), set({ values: this.options.values })]
@@ -1656,6 +1852,7 @@ export class MapFactory extends Factory<MapOptions> {
 
   render(o_value: o.Observable<unknown>, defaults: EditorSettings = default_settings): RenderableWidget {
     const settings = resolve_settings(this.options, defaults)
+    const checks = composite_errors(this, o_value, settings)
     const filter = create_filter_state()
     const keys_factory = this.options.keys
     const values_factory = this.options.values
@@ -1701,6 +1898,7 @@ export class MapFactory extends Factory<MapOptions> {
 
     return {
       ...render_composite_chrome({
+        errors: checks?.oo_counts,
         settings: defaults,
         factory: this as Factory<CommonNodeOptions>,
         o_value,
@@ -1727,6 +1925,8 @@ export class MapFactory extends Factory<MapOptions> {
                 value_preview_text(o_key.get()),
                 keys_factory,
                 settings,
+                undefined,
+                checks?.mounted,
               )}
               {render_element_or_preview(
                 safe_map_value(o_value, o_key),
@@ -1734,6 +1934,7 @@ export class MapFactory extends Factory<MapOptions> {
                 values_factory,
                 settings,
                 delete_entry(o_key.get()),
+                checks?.mounted,
               )}
             </e-grid-row>
           ),
@@ -1750,7 +1951,7 @@ export class MapFactory extends Factory<MapOptions> {
             )
           },
         }),
-      o_error: o_no_error,
+      o_error: checks?.oo_error ?? o_no_error,
     }
   }
 }
@@ -1761,6 +1962,11 @@ export function map(opts: MapOptions) {
 
 export class EitherFactory extends Factory<EitherOptions> {
   readonly kind = "either"
+
+  // An either holds nothing itself: a value is checked as the branch it resolves to.
+  override check_slots() {
+    return this.options.options
+  }
 
   override canHandle(value: unknown): boolean {
     return this.options.options.some((f) => f.canHandle(value))
