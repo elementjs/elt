@@ -216,7 +216,7 @@ return <ObjectEditor model={o_ledger} schema={ledger_schema} packed />
 
 ## Table — typed columns
 
-A table's `values` says what its rows are, and so what its columns are. With `values: object({ properties })`, a column shows the type its property declares (a name given as a `RegExp` matches every column it fits), and the column's menu offers the types of that property. A cell whose value the column's type can't handle shows the generic widget instead. With `free_keys: false`, a column the properties don't declare shows as unsupported. With `values: anything`, or none, the columns come from `columns` or from the data and every cell is in unknown mode.
+A table's `values` says what its rows are, and so what its columns are. With `values: object({ properties })`, a column shows the type its property declares (a name given as a `RegExp` matches every column it fits), and the column's menu offers the types of that property. A cell whose value the column's type can't handle shows the generic widget instead. With `free_keys: false`, a column the properties don't declare shows as unsupported. With `values: anything`, the columns come from `columns` or from the data and every cell is in unknown mode.
 
 A table needs predictable columns, so `values` must be one of those two. `array({ mode: "table", values: either(…) })` throws when the schema is built, and `mode: "auto"` lays such an array out as a list, where each row resolves its own type.
 
