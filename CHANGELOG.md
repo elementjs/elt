@@ -22,6 +22,7 @@ Everything since 3.1.0. To upgrade, follow [Migrating](./docs/md/migrating.md), 
 - `DateTimePicker`'s time popup is a set of wheels (`ScrollColumn`, scrolled natively, a value picked where scrolling stops or by a click) instead of arrows, and it takes `hour_step`. Steps are divisors of 12 (hours) or 60 (minutes, seconds): another value is rounded down to one (a `minute_step` of 7 gives 6).
 - `DateTimePicker` takes `readonly`; set to `true`, its model may be a `ReadonlyObservable` or a plain date.
 - `ObjectEditor` takes `readonly`, and its composite schema nodes the option of the same name: the value is shown, and nothing in the editor changes it. Set to `true`, the model may be a `ReadonlyObservable` or a plain value, and there is no Undo history.
+- `ObjectEditor`'s schema nodes take `check`, a function from a value to its error code (or `null`), and `check_all` (also an editor attribute). A composite whose schema has a `check` shows a ⚠ with the number of values in error on its header line: those on the page, or with `check_all` the whole collection. A schema with no `check` does no checking.
 - `RepeatCircular`: a virtual list without ends, its items repeating whichever way it is scrolled.
 - `RepeatVirtual`: infinite scrolling with `.OnEndReached()` / `.OnStartReached()` (rows prepended keep the visible rows in place), horizontal lists with `.Horizontal()` (right-to-left too), and `.itemAt(px)`.
 - `node_remove_range`, `node_move_range`, `without_motion` and `motion_is_enabled` are public.
@@ -43,3 +44,4 @@ Breaking; all in [Migrating](./docs/md/migrating.md):
 
 - `RepeatVirtual`'s `InitialPosition` and `setPosition` scroll to the row: they rendered the rows around it but left the scroll position where it was, and the list went back to the first row. Negative indices count from the end.
 - `setup_mutation_observer` disconnects a page's nodes when the page closes: on `pagehide` (Chrome blocks `unload`, and an `unload` listener kept the page out of the back/forward cache), not when the page goes into that cache, and from `<html>`, where it used to start from the doctype and disconnect nothing.
+- `ObjectEditor`'s tables show each cell with the type its column declares (a custom column factory was ignored for the generic widget). A table's `values` must now be `object(…)` or `anything`: `mode: "table"` with another type throws when the schema is built, and `mode: "auto"` lays such rows out as a list.
